@@ -252,8 +252,10 @@ function link(text, url) {
 // With no place ID, search by the address too, so a business with several
 // branches opens the right one rather than a list of them all.
 function mapsUrl(placeId, name, town, address) {
-  if (placeId) return "https://www.google.com/maps/place/?q=place_id:" + encodeURIComponent(placeId);
-  return "https://www.google.com/maps/search/?api=1&query=" + encodeURIComponent([name, address || town].filter(Boolean).join(", "));
+  // Google's official link: with query_place_id it opens that one place,
+  // not a list of results (the old "place_id:" link showed several).
+  const query = "https://www.google.com/maps/search/?api=1&query=" + encodeURIComponent([name, address || town].filter(Boolean).join(", "));
+  return placeId ? query + "&query_place_id=" + encodeURIComponent(placeId) : query;
 }
 // What a candidate is missing, in plain words, and how to fill it in.
 // Older finds stored just the field name; newer ones {field, why}.
@@ -361,7 +363,7 @@ const isOwner = () => role === "owner";
 
 async function load() {
   [shacks, cands, props] = await Promise.all([
-    run(db.from("shacks").select("id, slug, name, kind, also_kinds, town, address_lines, postcode, latitude, longitude, description, website_url, instagram_url, phone, opening_hours, seasonal_note, hours_checked_on, google_place_id, is_published, fave_rank, base_rating, rating_average, rating_count, closure, closed_from, reopens_on").order("name")),
+    run(db.from("shacks").select("id, slug, name, kind, also_kinds, town, address_lines, postcode, latitude, longitude, description, website_url, instagram_url, facebook_url, phone, opening_hours, seasonal_note, hours_checked_on, google_place_id, is_published, fave_rank, base_rating, rating_average, rating_count, closure, closed_from, reopens_on").order("name")),
     run(db.from("research_candidates").select("*").order("created_at")),
     run(db.from("shack_change_proposals").select("*").eq("status", "queued").order("created_at")),
   ]);
@@ -738,8 +740,8 @@ function candidateQuestion(r) {
     c.reasoning ? el("p", { text: c.reasoning }) : null,
     address ? el("p", { class: "small", text: "Address: " + address }) : null,
     missingList(c),
-    el("div", { class: "linkrow" }, link("Google Maps ↗", c.google_url || mapsUrl(c.google_place_id, c.name, c.town, address)),
-      link("Website ↗", c.website_url), link("Instagram ↗", c.instagram_url)),
+    el("div", { class: "linkrow" }, link("Google Maps ↗", c.google_place_id ? mapsUrl(c.google_place_id, c.name, c.town, address) : (c.google_url || mapsUrl(null, c.name, c.town, address))),
+      link("Website ↗", c.website_url), link("Instagram ↗", c.instagram_url), link("Facebook ↗", c.facebook_url)),
     evidenceDetails(c),
     el("label", { class: "chips", for: "candStars" }, el("span", { class: "small", text: "Starting stars" }), rating),
     c.rating_notes ? el("p", { class: "small muted", text: "Agent's suggestion: " + c.rating_notes } ) : null);
@@ -816,7 +818,7 @@ function changeQuestion(r, p) {
     el("p", { class: "q", text: q[0] }),
     dates ? el("p", { class: "small", text: dates }) : null,
     p.reasoning ? el("p", { text: p.reasoning }) : null,
-    el("div", { class: "linkrow" }, link("Google Maps ↗", mapsUrl(r.shack.google_place_id, name, r.shack.town)), link("Website ↗", r.shack.website_url), link("Instagram ↗", r.shack.instagram_url)),
+    el("div", { class: "linkrow" }, link("Google Maps ↗", mapsUrl(r.shack.google_place_id, name, r.shack.town)), link("Website ↗", r.shack.website_url), link("Instagram ↗", r.shack.instagram_url), link("Facebook ↗", r.shack.facebook_url)),
     p.evidence?.length ? evidenceDetails(p) : null,
     rating ? el("label", { class: "chips", for: "propStars" }, el("span", { class: "small", text: "Stars" }), rating) : null,
     el("div", { class: "chips" },
@@ -865,6 +867,7 @@ function placeSections(r) {
       field(r, { key: "phone", label: "Phone", type: "text" }),
       field(r, { key: "website_url", label: "Website", type: "url" }),
       field(r, { key: "instagram_url", label: "Instagram", type: "url" }),
+      field(r, { key: "facebook_url", label: "Facebook", type: "url" }),
       field(r, { key: "google_place_id", label: "Google Place ID (for live hours and photos)", type: "text" })),
     el("div", { class: "linkrow" }, link("Google Maps ↗", mapsUrl(s.google_place_id, s.name, s.town)),
       s.is_published && s.slug ? link("Share link ↗", "https://shuckit.app/shack/" + s.slug) : null),
@@ -1025,7 +1028,7 @@ function faveButtons(list, i) {
 // History: every change to the place, by people and the agent, with Undo
 // for the latest change to each field.
 const FIELD_LABEL = { name: "Name", kind: "Kind", also_kinds: "Other kinds", town: "Town", address_lines: "Address", postcode: "Postcode", description: "Description",
-  website_url: "Website", instagram_url: "Instagram", phone: "Phone", opening_hours: "Opening hours", seasonal_note: "Seasonal note",
+  website_url: "Website", instagram_url: "Instagram", facebook_url: "Facebook", phone: "Phone", opening_hours: "Opening hours", seasonal_note: "Seasonal note",
   hours_checked_on: "Hours checked", latitude: "Position", longitude: "Position", google_place_id: "Google Place ID",
   is_published: "On the map", fave_rank: "Fave", base_rating: "Starting stars", closure: "Closure", closed_from: "Closed from", reopens_on: "Reopens" };
 let editable = new Set(Object.keys(FIELD_LABEL));

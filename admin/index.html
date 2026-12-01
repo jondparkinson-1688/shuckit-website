@@ -403,7 +403,7 @@ const storyLength = (story) => (story || []).join("").length;
 const eventNeedsDates = (sp) => sp.kind === "event" && (!sp.start_date || (sp.end_date || sp.start_date) < today());
 const lat = (r) => v(r, "latitude"), lng = (r) => v(r, "longitude");
 function status(r) {
-  if (r.spot) return r.spot.published ? "live" : "draft";
+  if (r.spot) return r.spot.review === "waiting" ? "waiting" : r.spot.review === "declined" ? "declined" : r.spot.published ? "live" : "draft";
   if (!r.shack) return r.cand.status === "queued" ? "waiting" : "declined";
   if (r.cand?.status === "queued") return "waiting";
   if (r.shack.is_published) return "live";
@@ -417,6 +417,7 @@ function seasonallyClosed(s) {
   return (!s.closed_from || s.closed_from <= t) && (!s.reopens_on || s.reopens_on > t);
 }
 const needsYou = (r) => status(r) === "waiting" || r.props.length > 0;
+const SPOT_NEW = { event: "New event", oyster_bed: "New oyster bed", fishing_port: "New fishing port" };
 function statusPill(r) {
   const st = status(r);
   if (st === "live" && seasonallyClosed(r.shack)) return el("span", { class: "pill", text: r.shack.reopens_on ? "Closed till " + when(r.shack.reopens_on) : "Closed for the season" });
@@ -430,6 +431,7 @@ function flags(r) {
   const out = [];
   if (r.spot) {
     const sp = r.spot;
+    if (sp.review === "waiting") out.push(el("span", { class: "pill waiting", text: SPOT_NEW[sp.kind] || "New spot" }));
     if (sp.kind === "event") out.push(el("span", { class: "pill", text: sp.is_cancelled ? "Cancelled"
       : sp.start_date ? when(sp.start_date) : (sp.usual_month || "No month") + " · date TBD" }));
     if (!storyLength(sp.story)) out.push(el("span", { class: "pill", text: "No story" }));
@@ -455,7 +457,7 @@ const WEEK_AGO = () => new Date(Date.now() - 7 * 864e5).toISOString();
 const byName = (a, b) => v(a, "name").localeCompare(v(b, "name"));
 const VIEWS = [
   ["Work", [
-    { id: "needs", label: "Needs you", hot: true, sub: "Questions from the agent. Answer one and the next opens.",
+    { id: "needs", both: true, label: "Needs you", hot: true, sub: "Questions from the agent. Answer one and the next opens.",
       test: needsYou, sort: (a, b) => (b.cand?.status === "queued") - (a.cand?.status === "queued") || (b.cand?.confidence ?? 0) - (a.cand?.confidence ?? 0) || byName(a, b) },
     { id: "agent", label: "Added by the agent", sub: "Went live by itself in the last 7 days. Check its work.",
       test: (r) => r.shack && r.cand?.status === "published" && r.cand.decided_by === "Research agent" && r.cand.decided_at >= WEEK_AGO(),
@@ -494,7 +496,7 @@ const VIEW = Object.fromEntries(VIEWS.flatMap(([, list]) => list.map((x) => [x.i
 const PAGE = Object.fromEntries(PAGES.map((x) => [x.id, x]));
 if (!VIEW[S.view] && !PAGE[S.view]) S.view = "needs";
 
-const pool = (view) => (view?.spots ? spotRecords : records);
+const pool = (view) => (view?.both ? [...records, ...spotRecords] : view?.spots ? spotRecords : records);
 function rows() {
   const q = S.query.trim().toLowerCase();
   if (q) return [...records, ...spotRecords].filter((r) => (v(r, "name") + " " + (v(r, "town") || "")).toLowerCase().includes(q)).sort(byName);
@@ -509,7 +511,7 @@ function rows() {
 function draw() {
   memory.set("view", S.view); memory.set("mode", S.mode);
   if (S.sel) memory.set("sel", S.sel);
-  const needs = records.filter(needsYou).length;
+  const needs = [...records, ...spotRecords].filter(needsYou).length;
   document.title = (needs ? `(${needs}) ` : "") + "Shuck it admin";
   drawViews();
   drawCentre();
@@ -754,6 +756,7 @@ function drawPanel() {
   if (r.cand?.status === "queued") kids.push(candidateQuestion(r));
   for (const p of r.props) kids.push(changeQuestion(r, p));
   if (status(r) === "declined" && r.cand) kids.push(declinedBox(r));
+  if (r.spot?.review === "waiting") kids.push(spotQuestion(r));
   if (r.spot) kids.push(...spotSections(r));
   else if (r.shack) kids.push(...placeSections(r));
   else kids.push(candidateDetails(r.cand));
@@ -1098,7 +1101,8 @@ let editable = new Set(Object.keys(FIELD_LABEL));
 function describe(row) {
   const f = row.field, nv = row.new_value;
   if (row.spot_id) {
-    if (f === "added") return "Added by hand as a draft";
+    if (f === "added") return row.changed_by === "Research agent" ? "Found by the agent" : "Added by hand as a draft";
+    if (f === "review") return nv === "declined" ? "Not for Shuck it" : nv === "waiting" ? "Sent back for review" : "Reviewed";
     if (f === "published") return nv ? "Put on the map" : "Taken off the map";
     if (f === "is_cancelled") return nv ? "Marked as cancelled" : "No longer cancelled";
     if (f === "kind") return "Kind: " + (SPOT_KIND[nv] || nv);
@@ -1204,6 +1208,26 @@ function spotSections(r) {
     photoSection(r),
     el("div", { class: "sect" }, el("span", { class: "eyebrow", text: "History" }), el("ul", { class: "history", id: "history" }, el("li", { class: "muted", text: "Loading…" }))));
   return sections;
+}
+
+// A spot the agent found: "Add X to the map?"
+function spotQuestion(r) {
+  const sp = r.spot;
+  const answer = async (e, changes, message) => {
+    e.target.disabled = true;
+    try { await run(db.rpc("team_update_spot", { p_id: sp.id, p_changes: changes })); toast(message); } catch { e.target.disabled = false; return; }
+    await load();
+    showNext(r.key);
+  };
+  return el("div", { class: "ask" },
+    el("strong", { text: `Add ${sp.name} to the map?` }),
+    sp.agent_note ? el("p", { class: "small", text: sp.agent_note }) : null,
+    ...(sp.evidence || []).map((x) => el("p", { class: "small muted" }, link((x.source || "Source") + " ↗", x.url), x.says ? " " + x.says : "")),
+    el("div", { class: "chips" },
+      el("button", { class: "btn yes", text: "Add it", onclick: (e) => answer(e, { published: true, review: null }, `${sp.name} is on the map`) }),
+      el("button", { class: "btn", text: "Keep as draft", onclick: (e) => answer(e, { review: null }, `${sp.name} kept as a draft`) }),
+      el("button", { class: "btn no", text: "Not for Shuck it", onclick: (e) => answer(e, { review: "declined", published: false },
+        "Not for Shuck it. The agent won't suggest it again.") })));
 }
 
 // Our own photos, in order, each with its credit. With none, the app shows

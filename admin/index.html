@@ -175,6 +175,7 @@
     <strong>Shuck it admin</strong>
     <input class="field search" id="search" type="search" placeholder="Find any place or town" autocomplete="off">
     <button class="btn" id="addPlace">Add a place</button>
+    <button class="btn" id="addSpot">Add a spot</button>
     <span class="spacer"></span>
     <div class="who"><span id="me"></span> · <a href="#" id="signOut">Sign out</a></div>
   </header>
@@ -347,6 +348,7 @@ function hoursSummary(h) {
 // ---------------------------------------------------------------------------
 let role = null, email = null, userId = null;
 let shacks = [], cands = [], props = [], records = [], byKey = new Map();
+let spots = [], spotRecords = [];
 let history = { key: null, rows: [] };
 const S = {
   view: memory.get("view") || "needs",
@@ -357,6 +359,7 @@ const S = {
   asking: null,      // candidate id while choosing a "Not for Shuck it" reason
   moving: null,      // { key, lat, lng } while moving a pin
   adding: false,     // the Add a place form
+  addingSpot: false, // the Add a spot form
   fitted: null,      // which view the map last zoomed to
 };
 const isOwner = () => role === "owner";
@@ -367,6 +370,7 @@ async function load() {
     run(db.from("research_candidates").select("*").order("created_at")),
     run(db.from("shack_change_proposals").select("*").eq("status", "queued").order("created_at")),
   ]);
+  spots = await run(db.from("spots").select("*").order("name"));
   buildRecords();
 }
 
@@ -385,11 +389,21 @@ function buildRecords() {
     else if (c.status === "queued" || c.status === "declined") records.push({ key: "c:" + c.id, shack: null, cand: c, props: [] });
   }
   for (const p of props) byShack.get(p.shack_id)?.props.push(p);
-  for (const r of records) byKey.set(r.key, r);
+  // Events, oyster beds and fishing ports (to-do 40): records of their own,
+  // in their own views, edited through team_update_spot.
+  spotRecords = spots.map((sp) => ({ key: "s:" + sp.id, spot: sp, shack: null, cand: null, props: [] }));
+  for (const r of [...records, ...spotRecords]) byKey.set(r.key, r);
 }
-const v = (r, f) => (r.shack ? r.shack[f] : r.cand[f]);
+const v = (r, f) => (r.spot ? r.spot[f] : r.shack ? r.shack[f] : r.cand[f]);
+// The row being edited: a place or a spot.
+const obj = (r) => r.shack || r.spot;
+const SPOT_KIND = { event: "Event", oyster_bed: "Oyster bed", fishing_port: "Fishing port" };
+const kindLabel = (r) => r.spot ? SPOT_KIND[r.spot.kind] || r.spot.kind : kindsText(v(r, "kind"), v(r, "also_kinds"));
+const storyLength = (story) => (story || []).join("").length;
+const eventNeedsDates = (sp) => sp.kind === "event" && (!sp.start_date || (sp.end_date || sp.start_date) < today());
 const lat = (r) => v(r, "latitude"), lng = (r) => v(r, "longitude");
 function status(r) {
+  if (r.spot) return r.spot.published ? "live" : "draft";
   if (!r.shack) return r.cand.status === "queued" ? "waiting" : "declined";
   if (r.cand?.status === "queued") return "waiting";
   if (r.shack.is_published) return "live";
@@ -414,6 +428,14 @@ const QLABEL = { permanently_closed: "Closed for good?", seasonal_closure: "Clos
   starting_rating: "Starting stars", change_kind: "Kind?" };
 function flags(r) {
   const out = [];
+  if (r.spot) {
+    const sp = r.spot;
+    if (sp.kind === "event") out.push(el("span", { class: "pill", text: sp.is_cancelled ? "Cancelled"
+      : sp.start_date ? when(sp.start_date) : (sp.usual_month || "No month") + " · date TBD" }));
+    if (!storyLength(sp.story)) out.push(el("span", { class: "pill", text: "No story" }));
+    if (!(sp.photo_files || []).length && !sp.google_place_id) out.push(el("span", { class: "pill", text: "No photos" }));
+    return out;
+  }
   if (r.cand?.status === "queued") out.push(el("span", { class: "pill waiting", text: r.cand.suggestion_id ? "Sent in from the app" : "New place" }));
   for (const p of r.props) out.push(el("span", { class: "pill waiting", text: QLABEL[p.change] || p.change }));
   if (r.shack?.fave_rank) out.push(el("span", { class: "pill accent", text: "Fave " + r.shack.fave_rank }));
@@ -450,6 +472,14 @@ const VIEWS = [
     { id: "nostars", label: "No starting stars", sub: "Live places without your starting rating.", test: (r) => status(r) === "live" && r.shack.base_rating == null },
     { id: "nodesc", label: "No description", sub: "The agent writes these in your style on Mondays.", test: (r) => status(r) === "live" && !r.shack.description },
   ]],
+  ["Spots", [
+    { id: "events", spots: true, label: "Events", sub: "Festivals and food events. When next year's dates are announced, put them in and the app offers Check off again.",
+      test: (r) => r.spot.kind === "event", sort: (a, b) => (a.spot.start_date || "9").localeCompare(b.spot.start_date || "9") || byName(a, b) },
+    { id: "beds", spots: true, label: "Oyster beds and ports", sub: "Where oysters are grown and where the boats land their catch.",
+      test: (r) => r.spot.kind !== "event" },
+    { id: "nodates", spots: true, label: "Events needing dates", sub: "No dates yet, or last time's are over. They show the usual month with Exact date TBD.",
+      test: (r) => eventNeedsDates(r.spot) },
+  ]],
   ["Curate", [
     { id: "faves", label: "Shuck it faves", sub: "Shown in Search and Catch of the day, in this order.", test: (r) => !!r.shack?.fave_rank,
       sort: (a, b) => a.shack.fave_rank - b.shack.fave_rank },
@@ -464,12 +494,13 @@ const VIEW = Object.fromEntries(VIEWS.flatMap(([, list]) => list.map((x) => [x.i
 const PAGE = Object.fromEntries(PAGES.map((x) => [x.id, x]));
 if (!VIEW[S.view] && !PAGE[S.view]) S.view = "needs";
 
+const pool = (view) => (view?.spots ? spotRecords : records);
 function rows() {
   const q = S.query.trim().toLowerCase();
-  if (q) return records.filter((r) => (v(r, "name") + " " + (v(r, "town") || "")).toLowerCase().includes(q)).sort(byName);
+  if (q) return [...records, ...spotRecords].filter((r) => (v(r, "name") + " " + (v(r, "town") || "")).toLowerCase().includes(q)).sort(byName);
   const view = VIEW[S.view];
   if (!view) return [];
-  return records.filter(view.test).sort(view.sort || byName);
+  return pool(view).filter(view.test).sort(view.sort || byName);
 }
 
 // ---------------------------------------------------------------------------
@@ -483,9 +514,9 @@ function draw() {
   drawViews();
   drawCentre();
   drawPanel();
-  $("app").classList.toggle("has-place", !!(S.sel && byKey.get(S.sel)) || S.adding);
+  $("app").classList.toggle("has-place", !!(S.sel && byKey.get(S.sel)) || S.adding || S.addingSpot);
   $("app").classList.toggle("moving", !!S.moving);
-  $("app").classList.toggle("on-page", !!PAGE[S.view] && !S.query && !S.adding);
+  $("app").classList.toggle("on-page", !!PAGE[S.view] && !S.query && !S.adding && !S.addingSpot);
 }
 
 function drawViews() {
@@ -494,7 +525,7 @@ function drawViews() {
     navKids.push(el("div", { class: "grp", text: group }));
     const og = el("optgroup", { label: group });
     for (const view of list) {
-      const n = records.filter(view.test).length;
+      const n = pool(view).filter(view.test).length;
       navKids.push(el("button", { "aria-current": String(S.view === view.id && !S.query), onclick: () => pickView(view.id) },
         el("span", { text: view.label }), el("span", { class: "n" + (view.hot && n ? " hot" : ""), text: String(n) })));
       og.append(el("option", { value: view.id, text: `${view.label} (${n})` }));
@@ -516,7 +547,7 @@ function drawViews() {
 
 function pickView(id) {
   S.view = id; S.query = ""; $("search").value = "";
-  S.editing = null; S.asking = null; S.adding = false; S.moving = null;
+  S.editing = null; S.asking = null; S.adding = false; S.addingSpot = false; S.moving = null;
   const first = rows()[0];
   S.sel = first && !isPhone() ? first.key : null;
   draw();
@@ -561,7 +592,7 @@ function drawList(list) {
       onkeydown: (e) => { if (e.key === "Enter") select(r.key); } },
       el("td", {}, el("div", { class: "nm", text: v(r, "name") }), el("div", { class: "muted small", text: v(r, "town") || "" }),
         faves ? null : el("div", { class: "chips phone-only" }, statusPill(r), flags(r))),
-      el("td", { class: "kindcol", text: kindsText(v(r, "kind"), v(r, "also_kinds")) }),
+      el("td", { class: "kindcol", text: kindLabel(r) }),
       el("td", { class: faves ? "" : "statuscol" }, statusPill(r)),
       el("td", { class: faves ? "" : "flagcol" }, faves ? faveButtons(list, i) : el("div", { class: "chips" }, flags(r))))))));
 }
@@ -577,7 +608,7 @@ function lastRunLine() {
 
 function select(key) {
   if (S.moving) return;
-  S.sel = key; S.editing = null; S.asking = null; S.adding = false;
+  S.sel = key; S.editing = null; S.asking = null; S.adding = false; S.addingSpot = false;
   draw();
   $("panel").scrollTop = 0;
   if (S.mode === "map" && map) {
@@ -601,7 +632,7 @@ function drawMap(list) {
   setTimeout(() => map.invalidateSize(), 0);
   pins.clearLayers();
   const inView = new Set(list.map((r) => r.key));
-  for (const r of records) {
+  for (const r of [...records, ...spotRecords]) {
     if (lat(r) == null || lng(r) == null) continue;
     if (S.moving && r.key === S.moving.key) continue;
     const shown = inView.has(r.key);
@@ -657,7 +688,8 @@ async function refresh(keepKey) {
 }
 async function save(r, changes, message) {
   try {
-    await run(db.rpc("team_update_place", { p_id: r.shack.id, p_changes: changes }));
+    await run(r.spot ? db.rpc("team_update_spot", { p_id: r.spot.id, p_changes: changes })
+      : db.rpc("team_update_place", { p_id: r.shack.id, p_changes: changes }));
     S.editing = null;
     toast(message || "Saved");
   } catch { /* toast already shown */ }
@@ -707,6 +739,7 @@ function showNext(key) {
 function drawPanel() {
   const panel = $("panel");
   if (S.adding) { panel.replaceChildren(...addPlaceForm()); return; }
+  if (S.addingSpot) { panel.replaceChildren(...addSpotForm()); return; }
   if (PAGE[S.view] && !S.query) { panel.replaceChildren(); return; }
   const r = byKey.get(S.sel);
   if (!r) {
@@ -716,15 +749,16 @@ function drawPanel() {
   const kids = [
     el("button", { class: "btn back", text: "‹ Back", onclick: () => { S.sel = null; S.editing = null; draw(); } }),
     el("div", { style: "display:grid;gap:6px" }, el("h4", { text: v(r, "name") }),
-      el("div", { class: "chips" }, el("span", { class: "muted", text: [v(r, "town"), kindsText(v(r, "kind"), v(r, "also_kinds"))].filter(Boolean).join(" · ") }), statusPill(r))),
+      el("div", { class: "chips" }, el("span", { class: "muted", text: [v(r, "town"), kindLabel(r)].filter(Boolean).join(" · ") }), statusPill(r))),
   ];
   if (r.cand?.status === "queued") kids.push(candidateQuestion(r));
   for (const p of r.props) kids.push(changeQuestion(r, p));
   if (status(r) === "declined" && r.cand) kids.push(declinedBox(r));
-  if (r.shack) kids.push(...placeSections(r));
+  if (r.spot) kids.push(...spotSections(r));
+  else if (r.shack) kids.push(...placeSections(r));
   else kids.push(candidateDetails(r.cand));
   panel.replaceChildren(...kids);
-  if (r.shack) loadHistory(r);
+  if (r.shack || r.spot) loadHistory(r);
 }
 
 // "Add X to the map?"
@@ -878,11 +912,14 @@ function placeSections(r) {
 }
 
 function display(r, f) {
-  const val = r.shack[f.key];
+  const val = obj(r)[f.key];
   switch (f.type) {
     case "kind": return kindsText(val, r.shack.also_kinds);
     case "stars": return val == null ? "" : stars(val);
     case "lines": return (val || []).join("\n");
+    case "paras": return (val || []).join("\n\n") + (val && val.length ? `\n(${storyLength(val)} of 800 characters)` : "");
+    case "date": return val ? when(val) : "";
+    case "spotkind": return SPOT_KIND[val] || val || "";
     case "hours": return hoursSummary(val) || "";
     case "closure":
       if (!val) return "Open";
@@ -902,9 +939,28 @@ function field(r, f) {
     if (f.note) row.append(el("span", { class: "small muted", text: f.note }));
     return row;
   }
-  const s = r.shack;
+  const s = obj(r);
   let editor, read;
-  if (f.type === "kind") {
+  if (f.type === "spotkind") {
+    editor = el("select", { class: "field", id: "edit-spotkind" }, Object.entries(SPOT_KIND).map(([k, l]) => el("option", { value: k, text: l })));
+    editor.value = s.kind;
+    read = () => ({ kind: editor.value });
+  } else if (f.type === "date") {
+    editor = el("input", { class: "field", type: "date", id: "edit-" + f.key, value: s[f.key] || "" });
+    read = () => ({ [f.key]: editor.value || null });
+  } else if (f.type === "paras") {
+    const count = el("span", { class: "small muted" });
+    editor = el("div", { style: "display:grid;gap:6px" });
+    const box = el("textarea", { class: "field", id: "edit-" + f.key, rows: 10, value: (s[f.key] || []).join("\n\n") });
+    const recount = () => {
+      const n = box.value.split(/\n\s*\n/).map((x) => x.trim()).filter(Boolean).join("").length;
+      count.textContent = `${n} of 800 characters. Leave a blank line between paragraphs.`;
+      count.style.color = n > 800 ? "var(--warn)" : "";
+    };
+    box.addEventListener("input", recount); recount();
+    editor.append(box, count);
+    read = () => ({ [f.key]: box.value.split(/\n\s*\n/).map((x) => x.replace(/\s+/g, " ").trim()).filter(Boolean) });
+  } else if (f.type === "kind") {
     const main = el("select", { class: "field", id: "edit-kind" }, Object.entries(KIND).map(([k, l]) => el("option", { value: k, text: l })));
     main.value = s.kind;
     const ticks = Object.entries(KIND).map(([k, l]) => {
@@ -977,7 +1033,10 @@ function field(r, f) {
   return row;
 }
 function positionRow(r) {
-  const s = r.shack;
+  const s = obj(r);
+  if (r.spot) return el("div", { class: "frow" }, el("span", { class: "lbl", text: "Position" }),
+    el("div", { class: "val" }, el("span", { class: "muted", text: `${(+s.latitude).toFixed(5)}, ${(+s.longitude).toFixed(5)}` }),
+      el("button", { class: "btn small", text: "Move the pin", onclick: () => { S.mode = "map"; draw(); startMove(r); } })));
   const lookUp = async (e) => {
     if (!s.postcode) return toast("Add a postcode first", true);
     e.target.disabled = true;
@@ -1030,10 +1089,22 @@ function faveButtons(list, i) {
 const FIELD_LABEL = { name: "Name", kind: "Kind", also_kinds: "Other kinds", town: "Town", address_lines: "Address", postcode: "Postcode", description: "Description",
   website_url: "Website", instagram_url: "Instagram", facebook_url: "Facebook", phone: "Phone", opening_hours: "Opening hours", seasonal_note: "Seasonal note",
   hours_checked_on: "Hours checked", latitude: "Position", longitude: "Position", google_place_id: "Google Place ID",
-  is_published: "On the map", fave_rank: "Fave", base_rating: "Starting stars", closure: "Closure", closed_from: "Closed from", reopens_on: "Reopens" };
+  is_published: "On the map", fave_rank: "Fave", base_rating: "Starting stars", closure: "Closure", closed_from: "Closed from", reopens_on: "Reopens",
+  pills: "Pills", story: "Story", start_date: "First day", end_date: "Last day", usual_month: "Usual month", photo_files: "Photos",
+  photo_credits: "Photo credits", credits: "Sources" };
+let spotEditable = new Set(["name", "kind", "town", "latitude", "longitude", "published", "pills", "story", "start_date", "end_date",
+  "usual_month", "is_cancelled", "website_url", "instagram_url", "facebook_url", "phone", "photo_files", "photo_credits", "google_place_id", "credits"]);
 let editable = new Set(Object.keys(FIELD_LABEL));
 function describe(row) {
   const f = row.field, nv = row.new_value;
+  if (row.spot_id) {
+    if (f === "added") return "Added by hand as a draft";
+    if (f === "published") return nv ? "Put on the map" : "Taken off the map";
+    if (f === "is_cancelled") return nv ? "Marked as cancelled" : "No longer cancelled";
+    if (f === "kind") return "Kind: " + (SPOT_KIND[nv] || nv);
+    if ((f === "start_date" || f === "end_date") && nv) return `${FIELD_LABEL[f]}: ${when(nv)}`;
+    if (f === "pills" && Array.isArray(nv)) return nv.length ? "Pills: " + nv.join(", ") : "Pills removed";
+  }
   if (f === "created") return "Added by hand as a draft";
   if (f === "published") return `Added to the map by the agent${nv != null ? ` (${nv}/100 sure)` : ""}`;
   if (f.startsWith("candidate:")) return { published: "Added to the map", draft: "Kept as a draft", declined: "Not for Shuck it", queued: "Sent back for review" }[nv] || "Decision";
@@ -1051,8 +1122,9 @@ function describe(row) {
 async function loadHistory(r) {
   const box = $("history");
   if (history.key !== r.key) {
-    const { data, error } = await db.from("shack_change_log").select("*").eq("shack_id", r.shack.id)
-      .order("changed_at", { ascending: false }).limit(60);
+    const { data, error } = r.spot
+      ? await db.from("spot_change_log").select("*").eq("spot_id", r.spot.id).order("changed_at", { ascending: false }).limit(60)
+      : await db.from("shack_change_log").select("*").eq("shack_id", r.shack.id).order("changed_at", { ascending: false }).limit(60);
     if (error) { box.replaceChildren(el("li", { class: "muted", text: "Couldn't load the history." })); return; }
     history = { key: r.key, rows: data };
   }
@@ -1061,8 +1133,10 @@ async function loadHistory(r) {
   const items = [];
   for (const row of history.rows) {
     if (row.field === "longitude" || row.field === "hours_checked_on") continue; // shown with position / hours
-    const undoable = editable.has(row.field) && !seen.has(row.field);
-    if (editable.has(row.field)) seen.add(row.field);
+    const fields = r.spot ? spotEditable : editable;
+    const undoable = fields.has(row.field) && !seen.has(row.field);
+    if (fields.has(row.field)) seen.add(row.field);
+    const undoFn = r.spot ? "team_undo_spot_change" : "team_undo_change";
     const who = row.changed_by === email ? "you" : row.changed_by === "Research agent" ? "the agent" : row.changed_by;
     items.push(el("li", {},
       el("span", {}, describe(row), el("span", { class: "muted", text: ` · ${who}` })),
@@ -1070,10 +1144,10 @@ async function loadHistory(r) {
         undoable ? el("button", { class: "btn small", text: "Undo", onclick: async (e) => {
           e.target.disabled = true;
           try {
-            await run(db.rpc("team_undo_change", { p_log_id: row.id }));
+            await run(db.rpc(undoFn, { p_log_id: row.id }));
             if (row.field === "latitude") {
               const lngRow = history.rows.find((x) => x.field === "longitude" && x.changed_at === row.changed_at);
-              if (lngRow) await run(db.rpc("team_undo_change", { p_log_id: lngRow.id }));
+              if (lngRow) await run(db.rpc(undoFn, { p_log_id: lngRow.id }));
             }
             toast("Undone");
           } catch { e.target.disabled = false; return; }
@@ -1081,6 +1155,138 @@ async function loadHistory(r) {
         } }) : null)));
   }
   box.replaceChildren(...(items.length ? items : [el("li", { class: "muted", text: "No changes recorded yet." })]));
+}
+
+// ---------------------------------------------------------------------------
+// The spot panel: events, oyster beds and fishing ports (to-do 40)
+// ---------------------------------------------------------------------------
+const SPOT_PHOTOS = SUPABASE_URL + "/storage/v1/object/public/spot-photos/";
+function spotSections(r) {
+  const sp = r.spot;
+  const isEvent = sp.kind === "event";
+  const toggleRow = (label, on, text, onclick) => el("div", { class: "frow" }, el("span", { class: "lbl", text: label }),
+    el("div", { class: "val" }, el("span", { text }), el("button", { class: "toggle", "aria-label": label, "aria-pressed": String(!!on), onclick })));
+  const sections = [
+    el("div", { class: "sect" }, el("span", { class: "eyebrow", text: "In the app" }),
+      toggleRow("On the map", sp.published, sp.published ? "Live" : "Off: draft", () => {
+        if (!sp.published && !storyLength(sp.story)) return toast("Write its story first: nothing goes on the map without one", true);
+        save(r, { published: !sp.published }, sp.published ? "Taken off the map" : `${sp.name} is on the map`);
+      }),
+      field(r, { key: "kind", label: "Kind", type: "spotkind" })),
+  ];
+  if (isEvent) {
+    const dateState = sp.is_cancelled ? "Cancelled" : sp.start_date
+      ? (sp.end_date || sp.start_date) < today() ? "Finished: the app says Just missed it" : "Dates announced"
+      : "Shows " + (sp.usual_month || "its month") + " · Exact date TBD";
+    sections.push(el("div", { class: "sect" }, el("span", { class: "eyebrow", text: "Dates" }),
+      el("p", { class: "small muted", text: dateState }),
+      field(r, { key: "usual_month", label: "Usual month (shown until the dates are out), e.g. September or Summer", type: "text" }),
+      field(r, { key: "start_date", label: "First day", type: "date" }),
+      field(r, { key: "end_date", label: "Last day (leave empty for one day)", type: "date" }),
+      toggleRow("Cancelled", sp.is_cancelled, sp.is_cancelled ? "Yes: shown in red" : "No",
+        () => save(r, { is_cancelled: !sp.is_cancelled }, sp.is_cancelled ? "No longer cancelled" : "Marked as cancelled")),
+      el("div", { class: "chips" }, el("button", { class: "btn small", text: "Clear for next year", onclick: () =>
+        save(r, { start_date: null, end_date: null, is_cancelled: false },
+          "Cleared. It shows the usual month until you add next year's dates; check-offs start again then.") }))));
+  }
+  sections.push(
+    el("div", { class: "sect" }, el("span", { class: "eyebrow", text: "On the cards" }),
+      field(r, { key: "name", label: "Name", type: "text", required: true }),
+      field(r, { key: "town", label: "Town (shown in lists)", type: "text", required: true }),
+      positionRow(r),
+      isEvent ? null : field(r, { key: "pills", label: sp.kind === "oyster_bed" ? "Oysters grown here (one per line)" : "Main catches, most valuable first (one per line)", type: "lines" }),
+      field(r, { key: "story", label: "Story (800 characters at most)", type: "paras", important: true }),
+      field(r, { key: "credits", label: "Sources (shown under Get directions)", type: "textarea" }),
+      field(r, { key: "website_url", label: "Website", type: "url" }),
+      field(r, { key: "instagram_url", label: "Instagram", type: "url" }),
+      field(r, { key: "facebook_url", label: "Facebook", type: "url" }),
+      field(r, { key: "phone", label: "Phone", type: "text" })),
+    photoSection(r),
+    el("div", { class: "sect" }, el("span", { class: "eyebrow", text: "History" }), el("ul", { class: "history", id: "history" }, el("li", { class: "muted", text: "Loading…" }))));
+  return sections;
+}
+
+// Our own photos, in order, each with its credit. With none, the app shows
+// the Google place's photos instead (decision 057).
+function photoSection(r) {
+  const sp = r.spot;
+  const files = sp.photo_files || [], credits = sp.photo_credits || {};
+  const put = (nextFiles, nextCredits, message) => save(r, { photo_files: nextFiles, photo_credits: nextCredits }, message);
+  const rows = files.map((f, i) => {
+    const credit = el("input", { class: "field", value: credits[f] || "", placeholder: "Photographer, licence, source" });
+    return el("div", { class: "frow" },
+      el("img", { src: SPOT_PHOTOS + encodeURIComponent(f), alt: "", style: "width:100%;max-height:180px;object-fit:cover;border-radius:8px" }),
+      credit,
+      el("div", { class: "chips" },
+        el("button", { class: "btn small", text: "Save credit", onclick: () => put(files, { ...credits, [f]: credit.value.trim() }, "Credit saved") }),
+        el("button", { class: "btn small", text: "↑", "aria-label": "Move up", disabled: i === 0,
+          onclick: () => { const n = [...files]; [n[i - 1], n[i]] = [n[i], n[i - 1]]; put(n, credits, "Order saved"); } }),
+        el("button", { class: "btn small", text: "Remove", onclick: () => {
+          const c = { ...credits }; delete c[f];
+          put(files.filter((x) => x !== f), c, "Photo removed");
+        } })));
+  });
+  const file = el("input", { type: "file", accept: "image/jpeg,image/png", id: "spot-photo-file" });
+  const credit = el("input", { class: "field", id: "spot-photo-credit", placeholder: "Credit, e.g. Gareth James, CC BY-SA 2.0, Geograph" });
+  const upload = el("button", { class: "btn small", text: "Upload" });
+  upload.onclick = async () => {
+    const f = file.files?.[0];
+    if (!f) return toast("Choose a photo first", true);
+    if (!credit.value.trim()) return toast("Every photo needs its credit", true);
+    upload.disabled = true;
+    const name = `${sp.id.slice(0, 8)}-${Date.now()}.${f.type === "image/png" ? "png" : "jpg"}`;
+    const { error } = await db.storage.from("spot-photos").upload(name, f, { contentType: f.type });
+    if (error) { upload.disabled = false; return toast("Upload failed: " + error.message, true); }
+    await put([...files, name], { ...credits, [name]: credit.value.trim() }, "Photo added");
+  };
+  return el("div", { class: "sect" }, el("span", { class: "eyebrow", text: "Photos" }),
+    el("p", { class: "small muted", text: files.length ? "Shown in this order. Each needs its credit (photographer, licence, where from)."
+      : sp.google_place_id ? "None of our own, so the app shows the Google place's photos." : "None yet: the cards show No image." }),
+    ...rows,
+    el("div", { class: "frow" }, el("span", { class: "lbl", text: "Add a photo" }), file, credit, upload),
+    field(r, { key: "google_place_id", label: "Google Place ID (photos when there are none of our own; for an event, its venue)", type: "text" }),
+    sp.google_place_id ? el("div", { class: "linkrow" }, link("Check the Google place ↗", mapsUrl(sp.google_place_id, sp.name, sp.town))) : null);
+}
+
+// Add a spot by hand: name, kind, town, a position, and an event's month.
+function addSpotForm() {
+  const name = el("input", { class: "field", id: "spot-name", placeholder: "Name, e.g. Whitstable Rocks Oyster Festival" });
+  const kind = el("select", { class: "field", id: "spot-kind" }, Object.entries(SPOT_KIND).map(([k, l]) => el("option", { value: k, text: l })));
+  const town = el("input", { class: "field", id: "spot-town", placeholder: "Town, e.g. Whitstable" });
+  const where = el("input", { class: "field", id: "spot-where", placeholder: "Postcode, or latitude, longitude" });
+  const month = el("input", { class: "field", id: "spot-month", placeholder: "Usual month, e.g. September or Summer" });
+  kind.onchange = () => { month.hidden = kind.value !== "event"; };
+  const go = el("button", { class: "btn yes", text: "Add as a draft" });
+  go.onclick = async () => {
+    if (!name.value.trim() || !town.value.trim() || !where.value.trim()) return toast("Fill in the name, town and where it is", true);
+    if (kind.value === "event" && !month.value.trim()) return toast("An event needs its usual month", true);
+    go.disabled = true;
+    let pos;
+    const typed = where.value.split(",").map((x) => parseFloat(x));
+    if (typed.length === 2 && typed.every((x) => !isNaN(x))) pos = { latitude: typed[0], longitude: typed[1] };
+    else {
+      try {
+        const res = await fetch("https://api.postcodes.io/postcodes/" + encodeURIComponent(where.value.trim()));
+        pos = (await res.json()).result;
+        if (!pos) throw new Error();
+      } catch { go.disabled = false; return toast("Couldn't find that postcode", true); }
+    }
+    let id;
+    try {
+      id = await run(db.rpc("team_add_spot", { p_name: name.value, p_kind: kind.value, p_town: town.value,
+        p_latitude: pos.latitude, p_longitude: pos.longitude, p_usual_month: kind.value === "event" ? month.value : null }));
+    } catch { go.disabled = false; return; }
+    toast("Added as a draft. Write its story, add photos, then switch On the map on.");
+    S.addingSpot = false; S.view = kind.value === "event" ? "events" : "beds"; S.query = ""; $("search").value = "";
+    await refresh("s:" + id);
+  };
+  return [
+    el("button", { class: "btn back", text: "‹ Back", onclick: () => { S.addingSpot = false; draw(); } }),
+    el("h4", { text: "Add a spot" }),
+    el("p", { class: "muted", text: "An event, oyster bed or fishing port. It starts as a draft, off the map; nudge the pin after." }),
+    name, kind, town, where, month,
+    el("div", { class: "chips" }, go, el("button", { class: "btn", text: "Cancel", onclick: () => { S.addingSpot = false; draw(); } })),
+  ];
 }
 
 // Add a place by hand: name, kind, town and a position from the postcode.
@@ -1239,7 +1445,8 @@ $("search").addEventListener("input", (e) => {
   drawViews(); drawCentre();
 });
 $("viewSelect").onchange = (e) => pickView(e.target.value);
-$("addPlace").onclick = () => { S.adding = true; S.sel = null; S.editing = null; draw(); $("add-name")?.focus(); };
+$("addPlace").onclick = () => { S.adding = true; S.addingSpot = false; S.sel = null; S.editing = null; draw(); $("add-name")?.focus(); };
+$("addSpot").onclick = () => { S.addingSpot = true; S.adding = false; S.sel = null; S.editing = null; draw(); $("spot-name")?.focus(); };
 
 async function show() {
   const { data: { session } } = await db.auth.getSession();

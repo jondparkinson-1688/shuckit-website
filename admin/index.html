@@ -400,7 +400,8 @@ const obj = (r) => r.shack || r.spot;
 const SPOT_KIND = { event: "Event", oyster_bed: "Oyster bed", fishing_port: "Fishing port" };
 const kindLabel = (r) => r.spot ? SPOT_KIND[r.spot.kind] || r.spot.kind : kindsText(v(r, "kind"), v(r, "also_kinds"));
 const storyLength = (story) => (story || []).join("").length;
-const eventNeedsDates = (sp) => sp.kind === "event" && (!sp.start_date || (sp.end_date || sp.start_date) < today());
+const ALL_YEAR = "All year round";
+const eventNeedsDates = (sp) => sp.kind === "event" && sp.usual_month !== ALL_YEAR && (!sp.start_date || (sp.end_date || sp.start_date) < today());
 const lat = (r) => v(r, "latitude"), lng = (r) => v(r, "longitude");
 function status(r) {
   if (r.spot) return r.spot.review === "waiting" ? "waiting" : r.spot.review === "declined" ? "declined" : r.spot.published ? "live" : "draft";
@@ -433,7 +434,7 @@ function flags(r) {
     const sp = r.spot;
     if (sp.review === "waiting") out.push(el("span", { class: "pill waiting", text: SPOT_NEW[sp.kind] || "New spot" }));
     if (sp.kind === "event") out.push(el("span", { class: "pill", text: sp.is_cancelled ? "Cancelled"
-      : sp.start_date ? when(sp.start_date) : (sp.usual_month || "No month") + " · date TBD" }));
+      : sp.start_date ? when(sp.start_date) : sp.usual_month === ALL_YEAR ? ALL_YEAR : (sp.usual_month || "No month") + " · date TBD" }));
     if (!storyLength(sp.story)) out.push(el("span", { class: "pill", text: "No story" }));
     if (!(sp.photo_files || []).length && !sp.google_place_id) out.push(el("span", { class: "pill", text: "No photos" }));
     return out;
@@ -1181,10 +1182,11 @@ function spotSections(r) {
   if (isEvent) {
     const dateState = sp.is_cancelled ? "Cancelled" : sp.start_date
       ? (sp.end_date || sp.start_date) < today() ? "Finished: the app says Just missed it" : "Dates announced"
+      : sp.usual_month === ALL_YEAR ? "On all year round: no dates needed"
       : "Shows " + (sp.usual_month || "its month") + " · Exact date TBD";
     sections.push(el("div", { class: "sect" }, el("span", { class: "eyebrow", text: "Dates" }),
       el("p", { class: "small muted", text: dateState }),
-      field(r, { key: "usual_month", label: "Usual month (shown until the dates are out), e.g. September or Summer", type: "text" }),
+      field(r, { key: "usual_month", label: "Usual month (shown until the dates are out), e.g. September or Summer. All year round for tours and the like.", type: "text" }),
       field(r, { key: "start_date", label: "First day", type: "date" }),
       field(r, { key: "end_date", label: "Last day (leave empty for one day)", type: "date" }),
       toggleRow("Cancelled", sp.is_cancelled, sp.is_cancelled ? "Yes: shown in red" : "No",
